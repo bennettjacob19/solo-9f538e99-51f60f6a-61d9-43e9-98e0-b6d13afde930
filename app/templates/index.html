@@ -49,7 +49,7 @@
 <body>
 <header>
   <h1>预填充 / 续写分离演练 —— 确定性单层因果注意力（Flask + NumPy）</h1>
-  <p>预填充进程与续写进程各为独立 OS 进程，加载同一份权重；每 token 标注实际执行进程，交接按「KV 正文传输字节上限 + 可重算提示 token 数」双限额决策，支持中断与断点重试。</p>
+  <p>预填充进程与续写进程各为独立 OS 进程，加载同一份权重；每 token 标注实际执行进程，交接按「KV 正文传输字节上限 + 可重算提示 token 数」双限额决策，支持中断与断点重试。交互请求与普通作业共用预填充进程：交互请求带「首 token 最多等待预填充步数」承诺，调度按截止步解析核验，能同时兑现新单与所有已有承诺才接单。</p>
 </header>
 <main>
   <section class="card">
@@ -61,6 +61,7 @@
           <input id="prompt" value="{{ default_prompt }}">
         </div>
         <div><label>生成长度（含首个 token）</label><input id="gen_len" type="number" value="6" min="1"></div>
+        <div><label>首 token 最多等待预填充步数（留空=普通作业）</label><input id="max_wait" type="number" placeholder="例如 12" min="0"></div>
         <div><label>KV 正文传输字节上限</label><input id="tx_budget" type="number" value="1280"></div>
         <div><label>续写端可重算提示 token 数</label><input id="rc_budget" type="number" value="3"></div>
         <div><label>模拟中断：备好前 N 个后缀 KV 行后中断（留空不中断）</label><input id="interrupt_after" type="number" placeholder="例如 1" min="0"></div>
@@ -69,8 +70,14 @@
         <button type="submit">提交预填充</button>
         <button type="button" class="secondary" id="btn-ref">单进程贪心基线（对照）</button>
       </div>
-      <p class="muted" style="margin-top:8px">每个 KV 行（1 key + 1 value，float32）= <b>{{ kv_bytes_per_token }}</b> 字节；限额内「能接就接」，不足则保留首个 token 并说明原因。</p>
+      <p class="muted" style="margin-top:8px">每个 KV 行（1 key + 1 value，float32）= <b>{{ kv_bytes_per_token }}</b> 字节；限额内「能接就接」，不足则保留首个 token 并说明原因。填写「最多等待预填充步数」即为交互请求：预填充调度按已承诺的截止步做解析式核验，能同时兑现新单与所有已有承诺才接单，否则说明冲突。</p>
     </form>
+  </section>
+
+  <section class="card">
+    <h2>调度时钟</h2>
+    <div id="sched" class="kv muted">读取中…</div>
+    <p class="muted" style="margin-top:6px">1 个预填充模型步 = 预填充进程处理 1 个提示 token；正在计算的一步也算作已占用。</p>
   </section>
 
   <section class="card">
@@ -109,15 +116,50 @@ function bar(used, total, cls='') {
   const pct = total > 0 ? Math.min(100, Math.round(100*used/total)) : 0;
   return `<div class="bar ${cls}"><i style="width:${pct}%"></i></div>`;
 }
+function promiseBadge(j) {
+  if (j.role === 'background') return badge('普通作业','');
+  const cls = j.promise_valid ? '' : (j.promise_state === 'pending' ? 'warn' : 'err');
+  const label = {
+    pending: '承诺有效（待兑现）', fulfilled: '承诺已兑现', missed: '承诺未兑现',
+    released: '承诺已释放（暂停）', denied: '恢复申请被拒（仍暂停）', none: '—',
+  }[j.promise_state] || j.promise_state;
+  return badge(label, cls);
+}
+function promiseLine(j) {
+  if (j.role === 'background') return '普通作业：无首 token 承诺，按提交顺序在不危及承诺的步上推进。';
+  const dl = j.deadline_step ?? '—';
+  const ft = j.first_token_step ?? '—';
+  return `首 token 承诺：上限 <b>${j.max_wait_steps}</b> 步 · ` +
+    `承诺<b>${j.promise_valid ? '有效' : '无效'}</b> · ` +
+    `截止步 <b>${dl}</b> · 实际出首词步 <b>${ft}</b>` +
+    (j.last_deadline_step !== null && j.last_deadline_step !== j.deadline_step
+      && j.promise_state !== 'pending' ? ` · 上次截止步 ${j.last_deadline_step}` : '') +
+    (j.promise_note ? `<br><span class="muted">${esc(j.promise_note)}</span>` : '');
+}
 
 $('pf-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const prompt = $('prompt').value.split(',').map(x => parseInt(x.trim(),10)).filter(x => !Number.isNaN(x));
   const gen_len = parseInt($('gen_len').value,10);
   if (!prompt.length || prompt.some(x => x < 0 || x > 63)) return alert('提示 token 须为 0–63 的非空序列');
-  const {ok, body} = await api('/api/jobs', {method:'POST', body: JSON.stringify({prompt, gen_len})});
-  if (!ok) return alert(body.error || '提交失败');
-  log(`预填充作业 ${body.job_id} 已提交，prompt=[${prompt}] gen_len=${gen_len}`);
+  const payload = {prompt, gen_len};
+  const mw = $('max_wait').value.trim();
+  if (mw !== '') {
+    const v = parseInt(mw,10);
+    if (Number.isNaN(v) || v < 0) return alert('等待步数须为非负整数');
+    payload.max_wait_steps = v;
+  }
+  const {ok, status, body} = await api('/api/jobs', {method:'POST', body: JSON.stringify(payload)});
+  if (!ok) {
+    if (status === 409) {
+      log(`交互请求被拒（承诺冲突）：${body.reason}`);
+      alert('接单冲突，未接受：\n' + body.reason + '\n\n' + JSON.stringify(body.conflict, null, 2));
+    } else {
+      alert(body.error || '提交失败');
+    }
+    return;
+  }
+  log(`预填充作业 ${body.job_id} 已提交（${body.role}${body.role==='interactive'?`，最多等待 ${body.max_wait_steps} 步，截止步 ${body.deadline_step}`:''}），prompt=[${prompt}] gen_len=${gen_len}`);
   renderPrefill(body);
 });
 
@@ -144,8 +186,9 @@ function drawPrefill(state) {
     ? '<span class="muted">计算中…</span>'
     : `<span class="ok">${j.first_token}</span>（已可查看）`;
   state.el.innerHTML = `
-    <h3>${badge('预填充进程','pf')} ${esc(j.job_id)} ${badge(j.status, j.paused?'warn':'')} ${j.paused?badge('已暂停','warn'):''}</h3>
+    <h3>${badge('预填充进程','pf')} ${esc(j.job_id)} ${badge(j.role==='interactive'?'交互':'普通', '')} ${badge(j.status, j.paused?'warn':'')} ${j.paused?badge('已暂停','warn'):''} ${promiseBadge(j)}</h3>
     <div class="kv">prompt=[${j.prompt.join(', ')}] · 进度 ${j.processed}/${j.prompt.length} (${pct}%) · 首个 token：${ft}</div>
+    <div class="kv" style="margin-top:4px">${promiseLine(j)}</div>
     ${bar(j.processed, j.prompt.length)}
     <div class="row">
       <button class="secondary" data-act="pause" ${j.paused || j.status!=='running'?'disabled':''}>暂停预填充</button>
@@ -155,12 +198,19 @@ function drawPrefill(state) {
     <div id="dc-slot-${j.job_id.replace(/[^a-z0-9]/gi,'')}"></div>`;
   state.el.querySelector('[data-act=pause]').onclick = async () => {
     const {body} = await api(`/api/prefill/${j.job_id}/pause`, {method:'POST'});
-    log(`暂停 ${j.job_id}（已处理 ${body.processed}/${body.prompt.length}）——其他作业与续写不受影响`);
+    log(`暂停 ${j.job_id}（已处理 ${body.processed}/${body.prompt.length}）——首 token 承诺已释放，其他作业与续写不受影响`);
     state.data = body; drawPrefill(state);
   };
   state.el.querySelector('[data-act=resume]').onclick = async () => {
-    const {body} = await api(`/api/prefill/${j.job_id}/resume`, {method:'POST'});
-    log(`恢复 ${j.job_id}`); state.data = body; drawPrefill(state);
+    const {ok, status, body} = await api(`/api/prefill/${j.job_id}/resume`, {method:'POST'});
+    if (!ok) {
+      log(`恢复 ${j.job_id} 被拒（保持暂停）：${body.reason}`);
+      alert('恢复申请未通过，作业保持暂停：\n' + body.reason);
+      if (body.job) { state.data = body.job; drawPrefill(state); }
+      return;
+    }
+    log(`恢复 ${j.job_id}：以剩余 ${body.remaining_prompt_tokens} 个提示 token、原上限 ${body.max_wait_steps} 步重新申请通过，截止步 ${body.deadline_step}`);
+    state.data = body; drawPrefill(state);
   };
   state.el.querySelector('[data-act=handoff]').onclick = () => doHandoff(state);
 }
@@ -280,6 +330,24 @@ async function pollDecode(state) {
     if (body.status === 'done') break;
   }
 }
+
+async function pollScheduler() {
+  while (true) {
+    try {
+      const {ok, body} = await api('/api/stats');
+      if (ok && body.step !== undefined) {
+        const ps = (body.pending_promises || []).map(p =>
+          `${esc(p.job_id)}（剩余 ${p.remaining_tokens} token → 截止步 ${p.deadline_step}）`).join('；');
+        $('sched').innerHTML = `预填充步时钟 <b>${body.step}</b> · ` +
+          `正在计算：<b>${esc(body.inflight_job || '空闲')}</b> · ` +
+          `有效承诺 ${body.pending_promises.length} 个` +
+          (ps ? `<br><span class="muted">${ps}</span>` : '');
+      }
+    } catch (e) { /* gateway restarting */ }
+    await new Promise(r => setTimeout(r, 500));
+  }
+}
+pollScheduler();
 
 $('btn-ref').addEventListener('click', async () => {
   const prompt = $('prompt').value.split(',').map(x => parseInt(x.trim(),10)).filter(x => !Number.isNaN(x));

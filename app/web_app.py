@@ -62,12 +62,26 @@ def index():
 @app.post("/api/jobs")
 def submit_job():
     """Submit a prefill request. The first token is visible as soon as the
-    prefill process finishes the prompt."""
+    prefill process finishes the prompt.
+
+    An optional ``max_wait_steps`` makes it an interactive request with a
+    first-token promise measured in prefill model steps; the prefill process
+    accepts or rejects it against every existing promise.
+    """
     data = request.get_json(force=True)
-    prompt = [int(x) for x in data["prompt"]]
-    gen_len = int(data["gen_len"])
-    status, body = _http("POST", f"{PREFILL_URL}/prefill",
-                         {"prompt": prompt, "gen_len": gen_len})
+    payload = {"prompt": [int(x) for x in data["prompt"]],
+               "gen_len": int(data["gen_len"])}
+    raw_wait = data.get("max_wait_steps")
+    if raw_wait is not None and raw_wait != "":
+        payload["max_wait_steps"] = int(raw_wait)
+    status, body = _http("POST", f"{PREFILL_URL}/prefill", payload)
+    return jsonify(body), status
+
+
+@app.get("/api/stats")
+def stats():
+    """Scheduler view: global prefill step clock and live promises."""
+    status, body = _http("GET", f"{PREFILL_URL}/stats")
     return jsonify(body), status
 
 
